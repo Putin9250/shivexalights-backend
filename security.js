@@ -76,6 +76,10 @@ export function registerAdminAuth(app) {
     sessions.set(digest(token), now + SESSION_MS);
     return res.json({ token, expiresIn: SESSION_MS / 1000 });
   });
+  app.get("/api/admin/session", requireAdmin, (req, res) => {
+    const expiresIn = Math.max(0, Math.ceil((sessions.get(req.adminSession) - Date.now()) / 1000));
+    res.json({ expiresIn });
+  });
   app.post("/api/admin/logout", requireAdmin, (req, res) => {
     sessions.delete(req.adminSession);
     res.sendStatus(204);

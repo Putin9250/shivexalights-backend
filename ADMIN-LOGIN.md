@@ -9,7 +9,7 @@
 
 For local testing, use `http://localhost:5173/admin` while both the frontend and the backend are running. Local access reads the backend's `Server/.env`. Production access reads the backend service's Render environment variables.
 
-The admin session lasts 30 minutes. Sign in again after it expires, after a browser refresh, or after the backend restarts. Use **Log out** when you are finished.
+The admin session lasts 30 minutes. Refreshing the same browser tab keeps you signed in while the session is valid. Sign in again after it expires or the backend restarts. A new tab may ask you to sign in. Use **Log out** when you are finished.
 
 ## If sign-in fails
 
