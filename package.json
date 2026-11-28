@@ -17,5 +17,9 @@
     "mongoose": "^9.3.3",
     "node-cache": "^5.1.2",
     "razorpay": "^2.9.6"
+  },
+  "overrides": {
+    "body-parser": "2.4.0",
+    "qs": "6.17.1"
   }
 }

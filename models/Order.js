@@ -13,6 +13,8 @@ const OrderSchema = new mongoose.Schema(
     totalAmount: Number,
 
     paymentId: String,
+    checkoutKey: { type: String, unique: true, sparse: true, select: false },
+    archived: { type: Boolean, default: false },
     orderStatus: String,
 
     userId: String,

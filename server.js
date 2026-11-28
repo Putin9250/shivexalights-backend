@@ -9,7 +9,9 @@ import Razorpay from "razorpay";
 import Subscriber from "./models/Subscriber.js";
 import Blog from "./models/Blog.js";
 import Testimonial from "./models/Testimonial.js";
-import { hasStorefrontAdminKey, registerStorefrontSettings } from "./storefrontSettings.js";
+import { registerStorefrontSettings } from "./storefrontSettings.js";
+import { makeCustomerAuth, registerAdminAuth, requestLimit, requireAdmin } from "./security.js";
+import { registerOrders } from "./orders.js";
 
 dotenv.config();
 
@@ -22,11 +24,11 @@ const razorpay = new Razorpay({
 
 const app = express();
 
-app.set("trust proxy", 1);
+app.set("trust proxy", process.env.RENDER === "true" ? 1 : false);
 app.disable("x-powered-by");
+const isProduction = process.env.NODE_ENV === "production" || process.env.RENDER === "true";
 const allowedOrigins = new Set([
-  "http://localhost:5173",
-  "http://127.0.0.1:5173",
+  ...(!isProduction ? ["http://localhost:5173", "http://127.0.0.1:5173"] : []),
   "https://shivexalights.in",
   "https://www.shivexalights.in",
   process.env.CLIENT_ORIGIN,
@@ -40,14 +42,24 @@ app.use(cors({
   allowedHeaders: ["Content-Type", "Authorization"],
 }));
 app.use((req, res, next) => {
+  if (req.secure) res.setHeader("Strict-Transport-Security", "max-age=31536000");
   res.setHeader("X-Content-Type-Options", "nosniff");
   res.setHeader("X-Frame-Options", "DENY");
   res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
   res.setHeader("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
   next();
 });
-app.use(express.json());
+app.use(express.json({ limit: "100kb", inflate: false }));
+registerAdminAuth(app);
 registerStorefrontSettings(app);
+registerOrders(app, makeCustomerAuth(allowedOrigins), razorpay, () => cache.flushAll());
+
+const productFields = ["title", "description", "seoTitle", "seoDescription", "seoKeywords", "price", "oldPrice", "stock",
+  "categories", "subCategories", "sizes", "img", "img2", "img3", "img4", "isNew", "isFeatured", "isTrending", "recommendedProducts"];
+const blogFields = ["title", "slug", "excerpt", "content", "coverImg", "author", "tags", "relatedProducts", "isPublished", "seoTitle", "seoDescription"];
+const testimonialFields = ["name", "role", "comment", "rating", "avatar", "isFeatured"];
+const pickFields = (input, fields) => Object.fromEntries(fields.filter((field) => Object.hasOwn(input || {}, field))
+  .map((field) => [field, input[field]]));
 
 const xmlEscape = (value) => String(value || "").replace(/[<>&'\"]/g, (character) => ({ "<": "&lt;", ">": "&gt;", "&": "&amp;", "'": "&apos;", '"': "&quot;" }[character]));
 const publicSiteUrl = (req) => (process.env.PUBLIC_SITE_URL || `${req.protocol}://${req.get("host")}`).replace(/\/$/, "");
@@ -96,28 +108,23 @@ app.get("/api/health", (req, res) => {
 });
 
 // ─── Newsletter subscription ──────────────────────────────────────────────────
-app.post("/api/subscribe", async (req, res) => {
-  const { email } = req.body;
+app.post("/api/subscribe", requestLimit(10, 15 * 60_000), async (req, res) => {
+  const email = typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : "";
 
-  if (!email || !email.includes("@")) {
+  if (!email || email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
     return res.status(400).json({ error: "Valid email required" });
   }
 
   try {
-    const existing = await Subscriber.findOne({ email });
-    if (existing) {
-      return res.status(400).json({ error: "Email already subscribed" });
-    }
-    const subscriber = new Subscriber({ email });
-    await subscriber.save();
+    await Subscriber.updateOne({ email }, { $setOnInsert: { email } }, { upsert: true });
     res.json({ message: "Subscribed successfully" });
   } catch (err) {
-    console.error("Subscription error:", err);
+    if (err?.code === 11000) return res.json({ message: "Subscribed successfully" });
     res.status(500).json({ error: "Server error" });
   }
 });
 
-app.get("/api/subscribers", async (req, res) => {
+app.get("/api/subscribers", requireAdmin, async (req, res) => {
   try {
     const subscribers = await Subscriber.find().sort({ subscribedAt: -1 });
     res.json(subscribers);
@@ -126,7 +133,7 @@ app.get("/api/subscribers", async (req, res) => {
   }
 });
 
-app.delete("/api/subscribers/:id", async (req, res) => {
+app.delete("/api/subscribers/:id", requireAdmin, async (req, res) => {
   try {
     await Subscriber.findByIdAndDelete(req.params.id);
     res.json({ message: "Subscriber removed" });
@@ -161,7 +168,10 @@ app.get("/api/products", async (req, res) => {
     const filter = {};
     if (featured === "true") filter.isFeatured = true;
     if (trending === "true") filter.isTrending = true;
-    if (category)            filter.categories  = category;
+    if (category !== undefined && (typeof category !== "string" || category.length > 150)) {
+      return res.status(400).json({ error: "Invalid product category." });
+    }
+    if (category) filter.categories = category;
 
     const parsedLimit = Math.min(Math.max(parseInt(limit) || 12, 1), 100);
     const parsedPage  = Math.max(parseInt(page)  || 1,  1);
@@ -203,25 +213,25 @@ app.get("/api/products/:id", async (req, res) => {
     if (!product) return res.status(404).json({ message: "Product not found" });
     res.json(product);
   } catch (err) {
-    res.status(500).json(err);
+    res.status(500).json({ error: "The request could not be completed." });
   }
 });
 
 // ─── POST create product ──────────────────────────────────────────────────────
-app.post("/api/products", async (req, res) => {
+app.post("/api/products", requireAdmin, async (req, res) => {
   try {
-    const newProduct  = new Product(req.body);
+    const newProduct = new Product(pickFields(req.body, productFields));
     const savedProduct = await newProduct.save();
     cache.flushAll();
     res.json(savedProduct);
   } catch (err) {
-    res.status(500).json(err);
+    res.status(500).json({ error: "The request could not be completed." });
   }
 });
 
-app.put("/api/products/:id", async (req, res) => {
+app.put("/api/products/:id", requireAdmin, async (req, res) => {
   try {
-    const updatedProduct = await Product.findByIdAndUpdate(req.params.id, req.body, {
+    const updatedProduct = await Product.findByIdAndUpdate(req.params.id, { $set: pickFields(req.body, productFields) }, {
       new: true,
       runValidators: true,
     });
@@ -233,152 +243,36 @@ app.put("/api/products/:id", async (req, res) => {
   }
 });
 
-// ─── DELETE all products (utility) ───────────────────────────────────────────
-app.get("/delete-all", async (req, res) => {
+app.patch("/api/orders/:id", requireAdmin, async (req, res) => {
   try {
-    await Product.deleteMany({});
-    res.send("All products deleted");
-  } catch (err) {
-    res.status(500).json(err);
-  }
-});
-
-// ─── Orders ───────────────────────────────────────────────────────────────────
-app.post("/api/orders/validate", async (req, res) => {
-  try {
-    const lineItems = req.body.products;
-    if (!Array.isArray(lineItems) || lineItems.length === 0) {
-      return res.status(400).json({ error: "Your cart is empty" });
+    const status = req.body?.status;
+    if (!["Pending", "COD", "Paid", "Processing", "Shipped", "Delivered", "Cancelled"].includes(status)) {
+      return res.status(400).json({ error: "Invalid order status." });
     }
-    for (const lineItem of lineItems) {
-      const product = await Product.findById(lineItem.documentId || lineItem.id);
-      if (!product) throw new Error(`${lineItem.title || "Product"} is no longer available`);
-      const selectedSize = lineItem.size ? product.sizes.find((size) => size.name === lineItem.size) : null;
-      if (lineItem.size && !selectedSize) throw new Error(`The selected size for ${product.title} is unavailable`);
-      const usesVariantStock = selectedSize && Number.isFinite(Number(selectedSize.stock));
-      const availableStock = usesVariantStock ? Number(selectedSize.stock) : Number(product.stock ?? 0);
-      if (availableStock < Math.max(Number(lineItem.quantity) || 1, 1)) {
-        throw new Error(`Only ${availableStock} item(s) of ${product.title} are available`);
-      }
-    }
-    res.json({ valid: true });
-  } catch (err) {
-    res.status(400).json({ error: err.message || "Unable to validate cart" });
-  }
-});
-
-app.post("/api/orders/create-razorpay-order", async (req, res) => {
-  try {
-    const options = {
-      amount:   req.body.amount,
-      currency: "INR",
-      receipt:  "receipt_" + Date.now(),
-    };
-    const order = await razorpay.orders.create(options);
-    res.json(order);
-  } catch (err) {
-    console.error("Razorpay error:", err);
-    res.status(500).json({ error: "Razorpay failed" });
-  }
-});
-
-app.get("/api/orders/user/:userId", async (req, res) => {
-  try {
-    const orders = await Order.find({ userId: req.params.userId }).sort({ createdAt: -1 });
-    res.json(orders);
-  } catch (err) {
-    res.status(500).json(err);
-  }
-});
-
-app.post("/api/orders", async (req, res) => {
-  const stockUpdates = [];
-  try {
-    const orderData = req.body.data;
-    if (!orderData?.products?.length) {
-      return res.status(400).json({ error: "Your cart is empty" });
-    }
-
-    if (typeof orderData.phoneNumber !== "string" || !/^[0-9]{10}$/.test(orderData.phoneNumber)) {
-      return res.status(400).json({ error: "Enter a 10-digit phone number." });
-    }
-    if (typeof orderData.pin !== "string" || !/^[0-9]{6}$/.test(orderData.pin)) {
-      return res.status(400).json({ error: "Enter a 6-digit PIN code." });
-    }
-
-    // Validate inventory before creating an order. Products with variant stock use
-    // the chosen size's inventory; older products fall back to their overall stock.
-    for (const lineItem of orderData.products) {
-      const productId = lineItem.documentId || lineItem.id;
-      const quantity = Math.max(Number(lineItem.quantity) || 1, 1);
-      const product = await Product.findById(productId);
-      if (!product) throw new Error(`${lineItem.title || "Product"} is no longer available`);
-
-      const selectedSize = lineItem.size
-        ? product.sizes.find((size) => size.name === lineItem.size)
-        : null;
-      if (lineItem.size && !selectedSize) throw new Error(`The selected size for ${product.title} is unavailable`);
-
-      const usesVariantStock = selectedSize && Number.isFinite(Number(selectedSize.stock));
-      const availableStock = usesVariantStock ? Number(selectedSize.stock) : Number(product.stock ?? 0);
-      if (availableStock < quantity) throw new Error(`Only ${availableStock} item(s) of ${product.title} are available`);
-
-      stockUpdates.push({ product, selectedSize, usesVariantStock, quantity, applied: false });
-    }
-
-    for (const update of stockUpdates) {
-      if (update.usesVariantStock) update.selectedSize.stock -= update.quantity;
-      else update.product.stock -= update.quantity;
-      await update.product.save();
-      update.applied = true;
-    }
-
-    const order      = new Order(orderData);
-    const savedOrder = await order.save();
-    cache.flushAll();
-    res.json(savedOrder);
-  } catch (err) {
-    // Restore inventory if saving the order failed after stock was reserved.
-    await Promise.all(stockUpdates.filter((update) => update.applied).map(async (update) => {
-      if (update.usesVariantStock) update.selectedSize.stock += update.quantity;
-      else update.product.stock += update.quantity;
-      await update.product.save();
-    }));
-    console.error("Order error:", err);
-    res.status(400).json({ error: err.message || "Order not saved" });
-  }
-});
-
-
-
-
-////// ______________________________________________________________________________________________________________
-// Admin Panel ___________________---------------------------------------------------------
-
-app.patch("/api/orders/:id", async (req, res) => {
-  try {
-    const updated = await Order.findByIdAndUpdate(req.params.id, { orderStatus: req.body.status }, { new: true });
+    const updated = await Order.findOneAndUpdate({ _id: req.params.id, archived: { $ne: true } }, { orderStatus: status }, { new: true });
+    if (!updated) return res.status(404).json({ error: "Order not found." });
     res.json(updated);
-  } catch (err) { res.status(500).json(err); }
+  } catch (err) { res.status(500).json({ error: "The request could not be completed." }); }
 });
 
-app.delete("/api/orders/:id", async (req, res) => {
+app.delete("/api/orders/:id", requireAdmin, async (req, res) => {
   try {
-    await Order.findByIdAndDelete(req.params.id);
+    await Order.findByIdAndUpdate(req.params.id, { archived: true });
     res.json({ message: "Order deleted" });
-  } catch (err) { res.status(500).json(err); }
+  } catch (err) { res.status(500).json({ error: "The request could not be completed." }); }
 });
 
-app.delete("/api/products/:id", async (req, res) => {
+app.delete("/api/products/:id", requireAdmin, async (req, res) => {
   try {
     await Product.findByIdAndDelete(req.params.id);
+    cache.flushAll();
     res.json({ message: "Product deleted" });
-  } catch (err) { res.status(500).json(err); }
+  } catch (err) { res.status(500).json({ error: "The request could not be completed." }); }
 });
 // GET all orders (admin only)
-app.get("/api/orders", async (req, res) => {
+app.get("/api/orders", requireAdmin, async (req, res) => {
   try {
-    const orders = await Order.find().sort({ createdAt: -1 });
+    const orders = await Order.find({ archived: { $ne: true } }).sort({ createdAt: -1 });
     res.json(orders);
   } catch (err) {
     res.status(500).json({ error: "Failed to fetch orders" });
@@ -388,17 +282,14 @@ app.get("/api/orders", async (req, res) => {
 // ─── BLOGS API ─────────────────────────────────────────────────────────────────
 app.get("/api/blogs", async (req, res) => {
   try {
-    const blogs = await Blog.find({ isPublished: true }).sort({ createdAt: -1 });
+    const blogs = await Blog.find({ isPublished: true }, "title slug excerpt coverImg author tags relatedProducts createdAt").sort({ createdAt: -1 }).lean();
     res.json(blogs);
   } catch (err) {
     res.status(500).json({ error: "Failed to fetch blogs" });
   }
 });
 
-app.get("/api/admin/blogs", async (req, res) => {
-  if (!hasStorefrontAdminKey(req)) {
-    return res.status(401).json({ error: "A valid storefront settings key is required." });
-  }
+app.get("/api/admin/blogs", requireAdmin, async (req, res) => {
   try {
     res.set("Cache-Control", "no-store");
     return res.json(await Blog.find().sort({ createdAt: -1 }).lean());
@@ -434,31 +325,31 @@ app.get("/api/blogs/:slugOrId", async (req, res) => {
   }
 });
 
-app.post("/api/blogs", async (req, res) => {
+app.post("/api/blogs", requireAdmin, async (req, res) => {
   try {
-    const newBlog = new Blog(req.body);
+    const newBlog = new Blog(pickFields(req.body, blogFields));
     const savedBlog = await newBlog.save();
     res.json(savedBlog);
   } catch (err) {
-    res.status(500).json(err);
+    res.status(500).json({ error: "The request could not be completed." });
   }
 });
 
-app.put("/api/blogs/:id", async (req, res) => {
+app.put("/api/blogs/:id", requireAdmin, async (req, res) => {
   try {
-    const updatedBlog = await Blog.findByIdAndUpdate(req.params.id, req.body, { new: true, runValidators: true });
+    const updatedBlog = await Blog.findByIdAndUpdate(req.params.id, { $set: pickFields(req.body, blogFields) }, { new: true, runValidators: true });
     res.json(updatedBlog);
   } catch (err) {
-    res.status(500).json(err);
+    res.status(500).json({ error: "The request could not be completed." });
   }
 });
 
-app.delete("/api/blogs/:id", async (req, res) => {
+app.delete("/api/blogs/:id", requireAdmin, async (req, res) => {
   try {
     await Blog.findByIdAndDelete(req.params.id);
     res.json({ message: "Blog deleted" });
   } catch (err) {
-    res.status(500).json(err);
+    res.status(500).json({ error: "The request could not be completed." });
   }
 });
 
@@ -472,23 +363,28 @@ app.get("/api/testimonials", async (req, res) => {
   }
 });
 
-app.post("/api/testimonials", async (req, res) => {
+app.post("/api/testimonials", requireAdmin, async (req, res) => {
   try {
-    const newTestimonial = new Testimonial(req.body);
+    const newTestimonial = new Testimonial(pickFields(req.body, testimonialFields));
     const savedTestimonial = await newTestimonial.save();
     res.json(savedTestimonial);
   } catch (err) {
-    res.status(500).json(err);
+    res.status(500).json({ error: "The request could not be completed." });
   }
 });
 
-app.delete("/api/testimonials/:id", async (req, res) => {
+app.delete("/api/testimonials/:id", requireAdmin, async (req, res) => {
   try {
     await Testimonial.findByIdAndDelete(req.params.id);
     res.json({ message: "Testimonial deleted" });
   } catch (err) {
-    res.status(500).json(err);
+    res.status(500).json({ error: "The request could not be completed." });
   }
+});
+
+app.use((error, _req, res, _next) => {
+  const status = [400, 413, 415].includes(error.status) ? error.status : 500;
+  res.status(status).json({ error: status === 500 ? "The request could not be completed." : "Invalid request body." });
 });
 
 // ─── Start ────────────────────────────────────────────────────────────────────

@@ -1,4 +1,4 @@
-import { timingSafeEqual } from "node:crypto";
+import { requireAdmin } from "./security.js";
 import mongoose from "mongoose";
 
 const textLimits = {
@@ -74,17 +74,6 @@ function normalizeShoppingGuide(guide) {
   return { title, description, sections };
 }
 
-export function hasStorefrontAdminKey(req) {
-  const key = process.env.STOREFRONT_ADMIN_KEY;
-  const localOnly = process.env.LOCAL_STOREFRONT_SHORT_KEY === "true" &&
-    process.env.NODE_ENV !== "production" &&
-    ["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(req.socket.remoteAddress);
-  if (!key || key.length < (localOnly ? 12 : 24)) return false;
-  const expected = Buffer.from(`Bearer ${key}`);
-  const received = Buffer.from(req.get("Authorization") || "");
-  return expected.length === received.length && timingSafeEqual(expected, received);
-}
-
 export function registerStorefrontSettings(app) {
   app.get("/api/storefront-settings", async (_req, res) => {
     try {
@@ -94,10 +83,7 @@ export function registerStorefrontSettings(app) {
     }
   });
 
-  app.put("/api/storefront-settings", async (req, res) => {
-    if (!hasStorefrontAdminKey(req)) {
-      return res.status(401).json({ error: "A valid storefront settings key is required." });
-    }
+  app.put("/api/storefront-settings", requireAdmin, async (req, res) => {
     const update = {};
     if (Object.hasOwn(req.body || {}, "shoppingGuides")) {
       const guides = req.body.shoppingGuides;
