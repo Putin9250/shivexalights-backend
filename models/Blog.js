@@ -18,6 +18,10 @@ const BlogSchema = new mongoose.Schema(
       default: "Shivexa Lighting Editorial",
     },
     tags: [String],
+    relatedProducts: {
+      type: [{ type: mongoose.Schema.Types.ObjectId, ref: "Product" }],
+      validate: ids => ids.length <= 8 && new Set(ids.map(String)).size === ids.length,
+    },
     isPublished: { type: Boolean, default: true },
 
     seoTitle: { type: String, default: "" },

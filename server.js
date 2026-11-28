@@ -9,6 +9,7 @@ import Razorpay from "razorpay";
 import Subscriber from "./models/Subscriber.js";
 import Blog from "./models/Blog.js";
 import Testimonial from "./models/Testimonial.js";
+import { hasStorefrontAdminKey, registerStorefrontSettings } from "./storefrontSettings.js";
 
 dotenv.config();
 
@@ -46,6 +47,7 @@ app.use((req, res, next) => {
   next();
 });
 app.use(express.json());
+registerStorefrontSettings(app);
 
 const xmlEscape = (value) => String(value || "").replace(/[<>&'\"]/g, (character) => ({ "<": "&lt;", ">": "&gt;", "&": "&amp;", "'": "&apos;", '"': "&quot;" }[character]));
 const publicSiteUrl = (req) => (process.env.PUBLIC_SITE_URL || `${req.protocol}://${req.get("host")}`).replace(/\/$/, "");
@@ -173,7 +175,7 @@ app.get("/api/products", async (req, res) => {
 
     // Parallel fetch: page of products + total count
     const [products, total] = await Promise.all([
-      Product.find(filter).skip(skip).limit(parsedLimit).lean(),
+      Product.find(filter).sort({ _id: 1 }).skip(skip).limit(parsedLimit).lean(),
       Product.countDocuments(filter),
     ]);
 
@@ -210,6 +212,7 @@ app.post("/api/products", async (req, res) => {
   try {
     const newProduct  = new Product(req.body);
     const savedProduct = await newProduct.save();
+    cache.flushAll();
     res.json(savedProduct);
   } catch (err) {
     res.status(500).json(err);
@@ -385,6 +388,18 @@ app.get("/api/blogs", async (req, res) => {
   }
 });
 
+app.get("/api/admin/blogs", async (req, res) => {
+  if (!hasStorefrontAdminKey(req)) {
+    return res.status(401).json({ error: "A valid storefront settings key is required." });
+  }
+  try {
+    res.set("Cache-Control", "no-store");
+    return res.json(await Blog.find().sort({ createdAt: -1 }).lean());
+  } catch {
+    return res.status(500).json({ error: "Failed to fetch admin blog posts." });
+  }
+});
+
 app.get("/api/blogs/:slugOrId", async (req, res) => {
   try {
     const { slugOrId } = req.params;
@@ -393,14 +408,19 @@ app.get("/api/blogs/:slugOrId", async (req, res) => {
 
     // Backward compatibility for old blog URLs
     if (!blog && mongoose.Types.ObjectId.isValid(slugOrId)) {
-      blog = await Blog.findById(slugOrId);
+      blog = await Blog.findOne({ _id: slugOrId, isPublished: true });
     }
 
-    if (!blog) {
+    if (!blog?.isPublished) {
       return res.status(404).json({ message: "Blog not found" });
     }
 
-    res.json(blog);
+    const [article, latestBlogs] = await Promise.all([
+      blog.populate("relatedProducts", "title img price sizes.name sizes.price"),
+      Blog.find({ isPublished: true, _id: { $ne: blog._id } }, "title slug coverImg createdAt")
+        .sort({ createdAt: -1 }).limit(4).lean(),
+    ]);
+    res.json({ ...article.toObject(), latestBlogs });
   } catch (err) {
     console.error("Get blog error:", err);
     res.status(500).json({ error: "Failed to fetch blog" });
@@ -419,7 +439,7 @@ app.post("/api/blogs", async (req, res) => {
 
 app.put("/api/blogs/:id", async (req, res) => {
   try {
-    const updatedBlog = await Blog.findByIdAndUpdate(req.params.id, req.body, { new: true });
+    const updatedBlog = await Blog.findByIdAndUpdate(req.params.id, req.body, { new: true, runValidators: true });
     res.json(updatedBlog);
   } catch (err) {
     res.status(500).json(err);

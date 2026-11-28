@@ -5,6 +5,9 @@ const ProductSchema = new mongoose.Schema(
   {
     title: String,
     description: String,
+    seoTitle: { type: String, trim: true, maxlength: 120 },
+    seoDescription: { type: String, trim: true, maxlength: 320 },
+    seoKeywords: { type: String, trim: true, maxlength: 500 },
     price: Number,
     oldPrice: Number,
     img: String,
