@@ -9,19 +9,69 @@ const textLimits = {
   seoTitle: 120, seoDescription: 320, seoKeywords: 500,
 };
 const toggles = ["showAnnouncement", "showFeatured", "showTrending", "showTestimonials", "showNewsletter"];
+const guideSlugs = ["delivery", "returns", "lighting-size-guide"];
+const guideLinkPaths = new Set([...guideSlugs.map((slug) => "/" + slug), "/contact", "/order", "/collection"]);
+
+const guideSectionSchema = new mongoose.Schema({
+  title: String,
+  body: String,
+  items: { type: [String], default: undefined },
+  link: { to: String, label: String },
+}, { _id: false });
+const guideSchema = new mongoose.Schema({
+  title: String,
+  description: String,
+  sections: { type: [guideSectionSchema], default: undefined },
+}, { _id: false });
+
 const schema = new mongoose.Schema({
   _id: String,
+  shoppingGuides: Object.fromEntries(guideSlugs.map((slug) => [slug, { type: guideSchema }])),
   filterCategories: { type: [String], default: undefined },
   ...Object.fromEntries(Object.keys(textLimits).map((key) => [key, String])),
   ...Object.fromEntries(toggles.map((key) => [key, Boolean])),
 });
 const Settings = mongoose.model("StorefrontSettings", schema);
 const filter = { _id: "storefront" };
-const fields = [...Object.keys(textLimits), ...toggles, "filterCategories"];
+const fields = [...Object.keys(textLimits), ...toggles, "filterCategories", "shoppingGuides"];
 
 function publicSettings(document) {
   return Object.fromEntries(fields.filter((key) => document?.[key] !== undefined)
     .map((key) => [key, document[key]]));
+}
+
+function readText(value, limit, required = true) {
+  const text = typeof value === "string" ? value.trim() : undefined;
+  if (text === undefined || text.length > limit || (required && !text)) return null;
+  return text;
+}
+
+function normalizeShoppingGuide(guide) {
+  const title = readText(guide?.title, 120);
+  const description = readText(guide?.description, 320);
+  if (!title || !description || !Array.isArray(guide?.sections) ||
+      guide.sections.length < 1 || guide.sections.length > 8) return null;
+
+  const sections = [];
+  for (const section of guide.sections) {
+    const sectionTitle = readText(section?.title, 120);
+    const body = readText(section?.body ?? "", 1800, false);
+    const rawItems = section?.items ?? [];
+    if (!sectionTitle || body === null || !Array.isArray(rawItems) || rawItems.length > 10) return null;
+    const items = rawItems.map((item) => readText(item, 240));
+    if (items.some((item) => !item) || (!body && !items.length)) return null;
+
+    const normalized = { title: sectionTitle };
+    if (body) normalized.body = body;
+    if (items.length) normalized.items = items;
+    if (section.link != null) {
+      const label = readText(section.link.label, 70);
+      if (!label || !guideLinkPaths.has(section.link.to)) return null;
+      normalized.link = { to: section.link.to, label };
+    }
+    sections.push(normalized);
+  }
+  return { title, description, sections };
 }
 
 export function hasStorefrontAdminKey(req) {
@@ -49,6 +99,18 @@ export function registerStorefrontSettings(app) {
       return res.status(401).json({ error: "A valid storefront settings key is required." });
     }
     const update = {};
+    if (Object.hasOwn(req.body || {}, "shoppingGuides")) {
+      const guides = req.body.shoppingGuides;
+      if (!guides || typeof guides !== "object" || Array.isArray(guides) || !Object.keys(guides).length) {
+        return res.status(400).json({ error: "Select a shopping guide to save." });
+      }
+      for (const [slug, guide] of Object.entries(guides)) {
+        if (!guideSlugs.includes(slug)) return res.status(400).json({ error: "Unknown shopping guide." });
+        const normalized = normalizeShoppingGuide(guide);
+        if (!normalized) return res.status(400).json({ error: "Check the guide title, text, lists, and links." });
+        update["shoppingGuides." + slug] = normalized;
+      }
+    }
     if (Object.hasOwn(req.body || {}, "filterCategories")) {
       const categories = req.body.filterCategories;
       if (!Array.isArray(categories) || categories.length > 500 ||
