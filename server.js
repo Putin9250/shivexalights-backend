@@ -299,6 +299,13 @@ app.post("/api/orders", async (req, res) => {
       return res.status(400).json({ error: "Your cart is empty" });
     }
 
+    if (typeof orderData.phoneNumber !== "string" || !/^[0-9]{10}$/.test(orderData.phoneNumber)) {
+      return res.status(400).json({ error: "Enter a 10-digit phone number." });
+    }
+    if (typeof orderData.pin !== "string" || !/^[0-9]{6}$/.test(orderData.pin)) {
+      return res.status(400).json({ error: "Enter a 6-digit PIN code." });
+    }
+
     // Validate inventory before creating an order. Products with variant stock use
     // the chosen size's inventory; older products fall back to their overall stock.
     for (const lineItem of orderData.products) {
