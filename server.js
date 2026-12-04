@@ -33,14 +33,23 @@ const allowedOrigins = new Set([
   "https://www.shivexalights.in",
   process.env.CLIENT_ORIGIN,
 ].filter(Boolean));
-app.use(cors({
-  origin(origin, callback) {
-    if (!origin || allowedOrigins.has(origin)) return callback(null, true);
+const previewOrigin = "https://putin9250.github.io";
+const publicPreviewPaths = /^\/api\/(?:health|products(?:\/[^/]+)?|blogs(?:\/[^/]+)?|testimonials|storefront-settings)\/?$/;
+app.use(cors((req, callback) => {
+  const origin = req.get("Origin");
+  const method = req.method === "OPTIONS" ? req.get("Access-Control-Request-Method") : req.method;
+  const previewRead = origin === previewOrigin &&
+    (method === "GET" || method === "HEAD") && publicPreviewPaths.test(req.path);
+
+  if (origin && !allowedOrigins.has(origin) && !previewRead) {
     return callback(new Error("Origin is not allowed by CORS"));
-  },
-  methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-  allowedHeaders: ["Content-Type", "Authorization"],
-  exposedHeaders: ["Retry-After"],
+  }
+  return callback(null, {
+    origin: true,
+    methods: previewRead ? ["GET", "HEAD", "OPTIONS"] : ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allowedHeaders: ["Content-Type", "Authorization"],
+    exposedHeaders: ["Retry-After"],
+  });
 }));
 app.use((req, res, next) => {
   if (req.secure) res.setHeader("Strict-Transport-Security", "max-age=31536000");
